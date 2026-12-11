@@ -2,7 +2,7 @@
 
 [project]
 name = "cutepandas"
-version = "0.7.0"
+version = "0.7.1"
 description = "Qt item models, delegates and widgets for dataframes (pandas, polars, pyarrow)"
 readme = "README.md"
 requires-python = ">=3.14"
