@@ -74,6 +74,7 @@ src layout: the package lives in `src/cutepandas/`.
 - `src/cutepandas/qtframe/qtframe.py`: experimental `QtFrame` DataFrame subclass that emits a
   Qt signal when an operation changes the shape. Not exported.
 - `src/cutepandas/utils/`: `icons.py` (dtype / `Kind` / index to icon), `helpers.py`,
+  `qttypes.py` (`IndexLike`, `source_model`),
   `i18n.py` (`N_` marker, `TranslateMixin` / `TranslatableHeaderMixin`: labels go
   through an optional `translate` callable, `retranslate()` re-shows them).
 - `src/cutepandas/constants/iconnames.py`: icon name constants.
@@ -147,8 +148,10 @@ messages (conventional commits).
 - Use prettyqt wrappers (`core.ModelIndex`, `constants.DISPLAY_ROLE`, `widgets.TableView`,
   `set_model`, ...) rather than raw Qt bindings.
 - Qt overrides keep Qt's camelCase names (`rowCount`, `data`, `keyPressEvent`).
-- Signals are declared as `core.Signal(...)`; ty cannot type them across both bindings, so
-  they carry `# ty: ignore[missing-argument]`.
+- Signals are declared as `core.Signal(...)` (no `ty: ignore` needed since ty 0.0.110).
+- Qt overrides take `index: IndexLike` (`cutepandas.utils.qttypes`: QModelIndex or
+  QPersistentModelIndex, as in the PySide6 stubs) and `role: int`; a view's model
+  below the proxies is `source_model(view, cls)` (checked), not `get_model(...)`.
 - Tests use pytest-qt (`qtbot`, `qtmodeltester`); the `df` fixture is a small 2-column frame.
   `tests/test_frames.py` and `tests/test_dataframemodel.py` run every test for pandas,
   pandas with pyarrow dtypes, pyarrow and polars (`BACKENDS`).
