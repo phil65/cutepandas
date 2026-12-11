@@ -38,6 +38,10 @@ src layout: the package lives in `src/cutepandas/`.
     `PandasIndexListModel` (index levels).
   - `categorymodel.py`: `CategoryModel` (read-only, any backend);
     `pandascategorylistmodel.py`: `PandasCategoryListModel(CategoryModel)` edits.
+  - `backgroundscans.py`: `BackgroundScans` (whole-column scans in one worker
+    thread, results as `ready(key, value)` on the GUI thread, `reset()` drops stale
+    ones) and `SYNC_SCAN_ROWS`: above it, `DataFrameModel` value ranges (colours),
+    `SchemaModel` null counts and `ColumnProfileWidget.set_column` run there.
   - `dataframeholder.py`: `DataFrameHolder` (shared, observable frame of any backend;
     `df` = native frame, `source` = adapter) and the `DataFrameHolderMixin`.
   - `pandasindexfilterproxymodel.py`: `BasePandasIndexFilterProxyModel` and subclasses
@@ -103,7 +107,10 @@ New fixed English labels: mark them with `N_` and show them via `self._tr(...)`.
 
 Threads: Qt methods, holder and widgets on the GUI thread; `DataFrameModel.prefetch`,
 `compute_sort_permutation`, `ChunkCache` and `FrameSource` reads on any thread. No
-module-level mutable state.
+module-level mutable state. Showing a frame must not scan whole columns on the GUI
+thread: use `BackgroundScans` (models keep `sync_scan_rows`; tests set it to 0 to
+exercise the worker path). Scans that hold the GIL (object columns) run in steps
+(`pandassource._GIL_STEP`), or the GUI waits for the worker.
 
 ## Where to look
 

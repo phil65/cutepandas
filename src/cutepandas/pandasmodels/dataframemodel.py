@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 import enum
+import functools
 import logging
 import threading
 from typing import TYPE_CHECKING, Any, Literal
@@ -26,6 +27,7 @@ from cutepandas.frames import (
     formatter_for,
     is_polars_frame,
 )
+from cutepandas.pandasmodels.backgroundscans import SYNC_SCAN_ROWS, BackgroundScans
 from cutepandas.pandasmodels.dataframeholder import DataFrameHolderMixin
 from cutepandas.utils import icons
 
@@ -110,6 +112,15 @@ def _make_state(
     )
 
 
+def _scan_range(state: _FrameState, col: int) -> tuple[float, float] | None:
+    """(min, max) of a column: a full scan (any thread)."""
+    with state.lock:
+        if col in state.ranges:  # computed meanwhile (e.g. by a prefetch worker)
+            return state.ranges[col]
+    assert state.source is not None
+    return state.source.value_range(col)
+
+
 # Built once: flags() runs per painted cell, and enum flag operations are slow.
 _READ_ONLY_FLAGS = constants.IS_ENABLED | constants.IS_SELECTABLE
 _EDITABLE_FLAGS = _READ_ONLY_FLAGS | constants.IS_EDITABLE
@@ -125,7 +136,10 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
 
     With `color_values=True`, numeric cells get a background whose intensity follows
     the value within the column's (min, max); booleans are green / red. The colours
-    are computed per block (vectorised), not per `data()` call.
+    are computed per block (vectorised), not per `data()` call. The (min, max) of a
+    column takes a full scan: for frames of more than `sync_scan_rows` rows it runs
+    in a worker thread (`BackgroundScans`), and the column's cells have no colour
+    (`BACKGROUND_ROLE` / `NormalizedRole` None) until `dataChanged` announces them.
 
     Sorting (`sort`, e.g. from a header click) has two modes:
 
@@ -140,7 +154,8 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
       the order.
 
     Threads: all Qt methods (`data`, `setData`, `sort`, assigning `df`, setters) run
-    on the GUI thread. `prefetch()` may run on any thread; it only fills the cache.
+    on the GUI thread. `prefetch()` may run on any thread; it only fills the cache
+    (there, column ranges are computed in place).
     """
 
     SUPPORTS = pd.DataFrame
@@ -201,7 +216,11 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self._cache: ChunkCache[CellChunk] = ChunkCache(chunk_rows, max_chunks)
         self._chunk_rows = chunk_rows
         self._state = _make_state(None, self._options)
+        self.sync_scan_rows = SYNC_SCAN_ROWS
+        """Frames with more rows compute column ranges in a worker thread."""
         super().__init__(*args, **kwargs)
+        self._scans = BackgroundScans(parent=self)
+        self._scans.ready.connect(self._on_range_ready)
         self._init_holder(df)
         self.holder.row_order_about_to_change.connect(self._on_row_order_about_to_change)
         self.holder.row_order_changed.connect(self._on_row_order_changed)
@@ -215,6 +234,7 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
 
     def _refresh_state(self):
         self._cache.clear()
+        self._scans.reset()  # ranges of the old frame / order: drop, don't emit
         self._state = _make_state(self.source, self._options, self.holder.row_order)
 
     def _on_holder_changed(self, origin: Any):
@@ -240,15 +260,40 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
 
     # --- chunk building (thread-safe) ---
 
-    def _column_range(self, state: _FrameState, col: int) -> tuple[float, float] | None:
+    def _column_range(self, state: _FrameState, col: int) -> Any:
+        """(min, max) of a column, None if it has none, or `BackgroundScans.PENDING`.
+
+        On the GUI thread a large frame's range is computed in the worker (see
+        `_on_range_ready`); elsewhere (prefetch workers) it is computed in place.
+        """
         with state.lock:
             if col in state.ranges:
                 return state.ranges[col]
-        assert state.source is not None
-        value_range = state.source.value_range(col)  # full scan, outside the lock
+        if (
+            state.row_count > self.sync_scan_rows
+            and threading.current_thread() is threading.main_thread()
+        ):
+            return self._scans.get(col, functools.partial(_scan_range, state, col))
+        value_range = _scan_range(state, col)  # full scan, outside the lock
         with state.lock:
             state.ranges[col] = value_range
         return value_range
+
+    def _on_range_ready(self, col: int, value_range: tuple[float, float] | None):
+        """A worker computed a range of the current frame: colour the column."""
+        state = self._state
+        with state.lock:
+            state.ranges[col] = value_range
+        if 0 <= col < len(state.columns) and state.row_count:
+            self.dataChanged.emit(
+                self.index(0, col),
+                self.index(state.row_count - 1, col),
+                [int(constants.BACKGROUND_ROLE), int(self.Roles.NormalizedRole)],
+            )
+
+    def is_scanning(self) -> bool:
+        """True while column ranges (for `color_values`) are computed in a worker."""
+        return self._scans.is_pending()
 
     def _get_palette(self) -> list[Any]:
         if self._palette is None:
@@ -265,9 +310,9 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         return self._palette
 
     def _add_colors(self, state: _FrameState, col: int, chunk: CellChunk):
-        chunk.scaled = True
         kind = state.columns[col].kind
         if kind == Kind.BOOLEAN:
+            chunk.scaled = True
             true, false = gui.QColor(0, 160, 0, 50), gui.QColor(220, 0, 0, 50)
             chunk.normalized = [None if v is None else float(v) for v in chunk.values]
             chunk.colors = [
@@ -275,8 +320,12 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
             ]
             return
         if kind not in {Kind.INTEGER, Kind.FLOAT, Kind.DECIMAL}:
+            chunk.scaled = True
             return
         value_range = self._column_range(state, col)
+        if value_range is BackgroundScans.PENDING:
+            return  # stays unscaled: coloured on access once the range is known
+        chunk.scaled = True
         if value_range is None:
             return
         lo, hi = value_range
@@ -482,6 +531,7 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         state = self._state
         with state.lock:
             state.ranges.pop(col, None)
+        self._scans.discard(col)  # a running scan of the column saw the old value
         self._cache.invalidate(column=col)
         if self._color_values:  # the column range may have changed
             last = self.index(state.row_count - 1, col)
