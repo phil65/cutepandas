@@ -9,6 +9,26 @@ from prettyqt import core
 from cutepandas.frames import FrameSource, as_source
 
 
+def _row_mask(marks: Any, rows: int) -> np.ndarray:
+    """A boolean mask of `rows` flags from a mask or from row positions."""
+    marks = np.asarray(marks)
+    if marks.dtype == np.bool_:
+        if marks.ndim != 1 or len(marks) != rows:
+            msg = f"Row marks need {rows} flags, got shape {marks.shape}"
+            raise ValueError(msg)
+        return marks
+    if marks.ndim != 1 or not (marks.size == 0 or np.issubdtype(marks.dtype, np.integer)):
+        msg = f"Row marks must be a boolean mask or row positions, got {marks.dtype}"
+        raise TypeError(msg)
+    positions = marks.astype(np.intp, copy=False)
+    if positions.size and (positions.min() < 0 or positions.max() >= rows):
+        msg = "Row marks contain positions outside the frame"
+        raise ValueError(msg)
+    mask = np.zeros(rows, dtype=np.bool_)
+    mask[positions] = True
+    return mask
+
+
 class DataFrameHolder(core.Object):
     """Holds the current frame for several models / widgets (GUI thread only).
 
@@ -24,22 +44,30 @@ class DataFrameHolder(core.Object):
     `row_order` is an optional display order (row positions, see `set_row_order`):
     a sort that only changes what the views show, without copying the frame.
     Replacing the frame clears it.
+
+    `row_marks` is an optional set of marked rows (a boolean mask by row position, see
+    `set_row_marks`): display only, e.g. to highlight the rows of a selection made
+    elsewhere. The models paint marked rows with their `mark_color`. Replacing the frame
+    clears it.
     """
 
     about_to_change = core.Signal(object)
     changed = core.Signal(object)
     row_order_about_to_change = core.Signal(object)
     row_order_changed = core.Signal(object)
+    row_marks_changed = core.Signal(object)
 
     def __init__(self, df: Any = None, **kwargs):
         super().__init__(**kwargs)
         self._df: Any = None
         self._source: FrameSource | None = None
         self._row_order: np.ndarray | None = None
+        self._row_marks: np.ndarray | None = None
         self._store(df)
 
     def _store(self, df: Any):
         self._row_order = None
+        self._row_marks = None
         if isinstance(df, pd.Series):
             df = df.to_frame()
         if df is None:
@@ -96,6 +124,28 @@ class DataFrameHolder(core.Object):
         self.row_order_about_to_change.emit(origin)
         self._row_order = order
         self.row_order_changed.emit(origin)
+
+    @property
+    def row_marks(self) -> np.ndarray | None:
+        """Marked rows: a boolean mask by row position (frame order), or None."""
+        return self._row_marks
+
+    def set_row_marks(self, marks: Any, origin: Any = None):
+        """Mark rows for display (e.g. highlight them) without touching the frame.
+
+        Positions are frame row positions (not display rows): the marks follow a
+        display-only sort. The frame and `row_order` stay as they are.
+
+        Args:
+            marks: A boolean mask with one entry per row (1 byte per row), integer row
+                positions (converted to a mask), or None to clear the marks.
+            origin: Passed on with the signal.
+        """
+        if marks is not None:
+            rows = 0 if self.source is None else self.source.row_count
+            marks = _row_mask(marks, rows)
+        self._row_marks = marks
+        self.row_marks_changed.emit(origin)
 
 
 class DataFrameHolderMixin:

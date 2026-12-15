@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 _RIGHT = constants.ALIGN_RIGHT | constants.ALIGN_V_CENTER
 _LEFT = constants.ALIGN_LEFT | constants.ALIGN_V_CENTER
 _PALETTE_STEPS = 64
+DEFAULT_MARK_COLOR = (255, 193, 7, 110)
+"""Background of marked rows (RGBA: amber, translucent)."""
 
 type SortMode = Literal["copy", "permutation"]
 
@@ -127,6 +129,11 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
     the value within the column's (min, max); booleans are green / red. The colours
     are computed per block (vectorised), not per `data()` call.
 
+    Marked rows (`set_row_marks`, stored as the holder's `row_marks`: a boolean mask by
+    frame row position) get `mark_color` as background (over `color_values` colours),
+    display only; the lookup is one array index per `data()` call, and the marks follow
+    a display-only sort. Replacing the frame clears them.
+
     Sorting (`sort`, e.g. from a header click) has two modes:
 
     - `"copy"` (default): the source builds a sorted copy of the frame
@@ -198,6 +205,8 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self._sort_mode: SortMode = sort_mode
         self._data_generation = 0
         self._palette: list[Any] | None = None
+        self._row_marks: np.ndarray | None = None
+        self._mark_color = gui.QColor(*DEFAULT_MARK_COLOR)
         self._cache: ChunkCache[CellChunk] = ChunkCache(chunk_rows, max_chunks)
         self._chunk_rows = chunk_rows
         self._state = _make_state(None, self._options)
@@ -205,6 +214,7 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self._init_holder(df)
         self.holder.row_order_about_to_change.connect(self._on_row_order_about_to_change)
         self.holder.row_order_changed.connect(self._on_row_order_changed)
+        self.holder.row_marks_changed.connect(self._on_row_marks_changed)
         self._refresh_state()
 
     @classmethod
@@ -216,6 +226,7 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
     def _refresh_state(self):
         self._cache.clear()
         self._state = _make_state(self.source, self._options, self.holder.row_order)
+        self._row_marks = self.holder.row_marks
 
     def _on_holder_changed(self, origin: Any):
         # Also for changes made by this model (sort): the cache belongs to the old frame.
@@ -229,6 +240,13 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
     def _on_row_order_changed(self, origin: Any):
         self._refresh_state()  # blocks were read in the old order
         self.layoutChanged.emit()
+
+    def _on_row_marks_changed(self, origin: Any):
+        self._row_marks = self.holder.row_marks
+        rows, cols = self.rowCount(), self.columnCount()
+        if rows and cols:
+            last = self.index(rows - 1, cols - 1)
+            self.dataChanged.emit(self.index(0, 0), last, [constants.BACKGROUND_ROLE])
 
     @property
     def cache(self) -> ChunkCache[CellChunk]:
@@ -386,7 +404,12 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
                 return chunk.display[row - chunk.start]
             case constants.ALIGNMENT_ROLE:
                 return self._state.alignments[col]
-            case constants.BACKGROUND_ROLE if self._color_values:
+            case constants.BACKGROUND_ROLE:
+                marks = self._row_marks
+                if marks is not None and marks[self.source_row(row)]:
+                    return self._mark_color
+                if not self._color_values:
+                    return None
                 chunk = self._scaled_chunk(row, col)
                 return None if chunk.colors is None else chunk.colors[row - chunk.start]
             case constants.EDIT_ROLE | constants.USER_ROLE:
@@ -551,6 +574,49 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         """Display order of the rows (row positions), None if not permuted."""
         return self._state.row_order
 
+    # --- row marks ---
+
+    def set_row_marks(self, marks: Any):
+        """Mark rows (frame positions: a boolean mask or row positions; None clears).
+
+        Display only: shared with the holder's other models, see
+        `DataFrameHolder.set_row_marks`.
+        """
+        self.holder.set_row_marks(marks, origin=self)
+
+    def clear_row_marks(self):
+        if self.holder.row_marks is not None:
+            self.holder.set_row_marks(None, origin=self)
+
+    @property
+    def row_marks(self) -> np.ndarray | None:
+        """The marked rows (boolean mask by frame row position), None if none."""
+        return self._row_marks
+
+    def has_row_marks(self) -> bool:
+        return self._row_marks is not None
+
+    def next_marked_row(self, after: int = -1) -> int | None:
+        """The first model row after `after` that is marked (display order), or None."""
+        marks = self._row_marks
+        if marks is None:
+            return None
+        start = max(after + 1, 0)
+        order = self._state.row_order
+        found = marks[start:] if order is None else marks[order[start:]]
+        if not found.size:
+            return None
+        first = int(np.argmax(found))
+        return start + first if found[first] else None
+
+    def set_mark_color(self, color: Any):
+        self._mark_color = gui.QColor(color)
+        if self._row_marks is not None:
+            self._on_row_marks_changed(self)
+
+    def get_mark_color(self) -> gui.QColor:
+        return gui.QColor(self._mark_color)
+
     # --- options ---
 
     def _emit_all_changed(self):
@@ -614,6 +680,12 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         get_color_values,
         set_color_values,
         doc="Colour numeric / boolean cells by value",
+    )
+    mark_color = core.Property(
+        gui.QColor,
+        get_mark_color,
+        set_mark_color,
+        doc="Background of marked rows (see `set_row_marks`)",
     )
 
 
