@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from prettyqt import constants, gui
 import pyarrow as pa
+import pyarrow.compute
 import pytest
 
 from cutepandas import pandasmodels, pandaswidgets
@@ -144,3 +145,64 @@ def test_marks_lookup_is_cheap_on_many_rows():
         model.data(index, BACKGROUND)
     assert time.perf_counter() - started < 0.5
     assert model.next_marked_row(rows - 3) == rows - 2  # 1_999_998 = 3 * 666_666
+
+
+def test_marks_set_while_the_frame_is_replaced_wait_for_the_new_frame():
+    """Marks of a new, shorter frame set inside the reset: no read past its end."""
+    holder = pandasmodels.DataFrameHolder(pd.DataFrame({"n": range(10)}))
+    # connected before the model: runs between the model's beginReset and its new state
+    holder.changed.connect(lambda _origin: holder.set_row_marks([0, 2]))
+    model = pandasmodels.DataFrameModel(holder)
+    reads: list[object] = []
+
+    def read_all(*_args):  # what a view does on dataChanged
+        rows = model.rowCount()
+        reads.extend(model.data(model.index(r, 0), BACKGROUND) for r in range(rows))
+
+    model.dataChanged.connect(read_all)
+    holder.df = pd.DataFrame({"n": range(3)})  # raised IndexError before
+    assert model.rowCount() == 3
+    assert [model.data(model.index(r, 0), BACKGROUND) is not None for r in range(3)] == [
+        True,
+        False,
+        True,
+    ]
+    assert model.next_marked_row(0) == 2
+
+
+def test_next_marked_row_scans_a_display_order_in_steps(monkeypatch):
+    from cutepandas.pandasmodels import dataframemodel
+
+    monkeypatch.setattr(dataframemodel, "MARK_SCAN_ROWS", 4)  # several steps on 10 rows
+    rows = 10
+    model = pandasmodels.DataFrameModel(pd.DataFrame({"n": np.arange(rows)[::-1]}))
+    model.set_sort_mode("permutation")
+    model.sort(0, constants.ASCENDING)  # display row r = frame row 9 - r
+    model.set_row_marks([9, 2])  # display rows 0 and 7
+    assert model.next_marked_row() == 0
+    assert model.next_marked_row(0) == 7  # in the second step
+    assert model.next_marked_row(7) is None
+    model.set_row_marks([0])  # display row 9: the last step
+    assert model.next_marked_row(3) == 9
+    model.set_row_marks(np.zeros(rows, dtype=bool))
+    assert model.next_marked_row() is None
+
+
+def test_nullable_boolean_masks(frame):
+    """Masks from a frame's own columns (nulls = not marked), on every backend."""
+    data = pd.DataFrame({"n": [3, None, 2, 5, 4]})
+    masks = [
+        data["n"].convert_dtypes() > 2,  # pandas nullable boolean
+        data["n"].convert_dtypes(dtype_backend="pyarrow") > 2,  # bool[pyarrow]
+        pa.compute.greater(pa.array([3, None, 2, 5, 4]), 2),  # pyarrow
+        pa.chunked_array([pa.array([True, None]), pa.array([False, True, True])]),
+        pl.Series([3, None, 2, 5, 4]) > 2,  # polars
+    ]
+    model = pandasmodels.DataFrameModel(frame)
+    for mask in masks:
+        model.set_row_marks(mask)
+        assert model.row_marks is not None
+        assert model.row_marks.dtype == np.bool_
+        assert model.row_marks.tolist() == [True, False, False, True, True], mask
+    model.set_row_marks(pd.Series([1, 3]))  # positions as a Series
+    assert model.row_marks.tolist() == [False, True, False, True, False]

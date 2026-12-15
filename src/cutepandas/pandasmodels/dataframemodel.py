@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 _RIGHT = constants.ALIGN_RIGHT | constants.ALIGN_V_CENTER
 _LEFT = constants.ALIGN_LEFT | constants.ALIGN_V_CENTER
 _PALETTE_STEPS = 64
+MARK_SCAN_ROWS = 65_536
+"""Rows `next_marked_row` reads per step through a display order (bounded memory)."""
 DEFAULT_MARK_COLOR = (255, 193, 7, 110)
 """Background of marked rows (RGBA: amber, translucent)."""
 
@@ -206,6 +208,8 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self._data_generation = 0
         self._palette: list[Any] | None = None
         self._row_marks: np.ndarray | None = None
+        self._replacing = False
+        """Between the holder's `about_to_change` and `changed` (old state)."""
         self._mark_color = gui.QColor(*DEFAULT_MARK_COLOR)
         self._cache: ChunkCache[CellChunk] = ChunkCache(chunk_rows, max_chunks)
         self._chunk_rows = chunk_rows
@@ -228,10 +232,15 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self._state = _make_state(self.source, self._options, self.holder.row_order)
         self._row_marks = self.holder.row_marks
 
+    def _on_holder_about_to_change(self, origin: Any):
+        self._replacing = True
+        super()._on_holder_about_to_change(origin)
+
     def _on_holder_changed(self, origin: Any):
         # Also for changes made by this model (sort): the cache belongs to the old frame.
         self._data_generation += 1
         self._refresh_state()
+        self._replacing = False
         super()._on_holder_changed(origin)
 
     def _on_row_order_about_to_change(self, origin: Any):
@@ -242,6 +251,10 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
         self.layoutChanged.emit()
 
     def _on_row_marks_changed(self, origin: Any):
+        if self._replacing:
+            # marks of the new frame while the model still shows the old one (inside a
+            # reset): `_refresh_state` takes them when the frame arrives
+            return
         self._row_marks = self.holder.row_marks
         rows, cols = self.rowCount(), self.columnCount()
         if rows and cols:
@@ -603,11 +616,16 @@ class DataFrameModel(DataFrameHolderMixin, core.AbstractTableModel):
             return None
         start = max(after + 1, 0)
         order = self._state.row_order
-        found = marks[start:] if order is None else marks[order[start:]]
-        if not found.size:
-            return None
-        first = int(np.argmax(found))
-        return start + first if found[first] else None
+        if order is None:  # a view: argmax stops at the first True
+            found = marks[start:]
+            first = int(np.argmax(found)) if found.size else 0
+            return start + first if found.size and found[first] else None
+        for chunk in range(start, len(order), MARK_SCAN_ROWS):  # gather in bounded steps
+            found = marks[order[chunk : chunk + MARK_SCAN_ROWS]]
+            first = int(np.argmax(found))
+            if found[first]:
+                return chunk + first
+        return None
 
     def set_mark_color(self, color: Any):
         self._mark_color = gui.QColor(color)

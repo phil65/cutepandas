@@ -5,13 +5,37 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from prettyqt import core
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from cutepandas.frames import FrameSource, as_source
 
 
+def _as_numpy(marks: Any) -> np.ndarray:
+    """NumPy values of a mask / positions; nullable booleans with nulls as False.
+
+    pandas (nullable or Arrow-backed), pyarrow and polars boolean arrays with nulls would
+    become object arrays through `np.asarray`.
+    """
+    if isinstance(marks, pd.Series | pd.Index | pd.api.extensions.ExtensionArray):
+        if pd.api.types.is_bool_dtype(marks.dtype):
+            return np.asarray(marks.to_numpy(dtype=np.bool_, na_value=False))
+        return np.asarray(marks.to_numpy())
+    if isinstance(marks, pa.Array | pa.ChunkedArray):
+        if pa.types.is_boolean(marks.type):
+            marks = pc.fill_null(marks, False)
+        return np.asarray(marks.to_numpy(zero_copy_only=False))
+    module = type(marks).__module__
+    if module.startswith("polars") and hasattr(marks, "fill_null"):  # a polars Series
+        if str(marks.dtype) == "Boolean":
+            marks = marks.fill_null(False)
+        return np.asarray(marks.to_numpy())
+    return np.asarray(marks)
+
+
 def _row_mask(marks: Any, rows: int) -> np.ndarray:
     """A boolean mask of `rows` flags from a mask or from row positions."""
-    marks = np.asarray(marks)
+    marks = _as_numpy(marks)
     if marks.dtype == np.bool_:
         if marks.ndim != 1 or len(marks) != rows:
             msg = f"Row marks need {rows} flags, got shape {marks.shape}"
@@ -137,8 +161,10 @@ class DataFrameHolder(core.Object):
         display-only sort. The frame and `row_order` stay as they are.
 
         Args:
-            marks: A boolean mask with one entry per row (1 byte per row), integer row
-                positions (converted to a mask), or None to clear the marks.
+            marks: A boolean mask with one entry per row (1 byte per row; NumPy, or a
+                pandas / pyarrow / polars boolean array, whose nulls count as not
+                marked), integer row positions (converted to a mask), or None to clear
+                the marks.
             origin: Passed on with the signal.
         """
         if marks is not None:
