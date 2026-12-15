@@ -99,6 +99,12 @@ only emits `sort_requested`; in permutation mode the controller computes the ord
 worker thread (latest request wins, stale results are
 dropped via the model's data generation).
 
+Row marks: `DataFrameHolder.row_marks` (boolean mask by frame row position, cleared when
+the frame is replaced; `set_row_marks` also takes positions) is display only;
+`DataFrameModel` returns `mark_color` as `BACKGROUND_ROLE` of marked rows (one array
+index per `data()` call, through `source_row`, so marks follow a permutation sort) and
+the cell delegate queries that role only while the model colours values or has marks.
+
 New fixed English labels: mark them with `N_` and show them via `self._tr(...)`.
 
 Threads: Qt methods, holder and widgets on the GUI thread; `DataFrameModel.prefetch`,
